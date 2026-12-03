@@ -31,31 +31,10 @@
 
 飞书话题群 ↔ AI 编程 CLI 桥接。Daemon 监听飞书消息，每个新话题自动 spawn 一个独立 CLI 进程（Claude Code / Codex / Antigravity / Grok / Pi 等 20+ 种，完整列表见 README）。
 
-## 构建 & 运行
+## 构建与运行
 
-```bash
-bun run build                # tsc 编译
-bun run daemon:restart       # 仅用于未由 systemd 管理的环境，且须已获重启授权
-bun run daemon:logs          # 查看日志
-```
-
-- 代码改动按影响范围执行测试和构建验证；生产 checkout 的构建验证使用隔离副本。build/test 不构成全局认领、部署、重启或 live 手测的授权。Linux 已启用 `botmux.service` 时，获得重启授权后从会话外执行 `systemctl --user restart botmux.service`，详见 [本地部署规则](LOCAL_OVERLAY.md#build-and-deployment)。
-
-⚠️ **别用裸 `node` 起 daemon。** 未由 systemd 管理的环境使用 `bun run daemon:*`；已启用 `botmux.service` 的本机遵循上文的授权与 systemd 规则。会话存储硬依赖 SQLite 引擎
-（`node:sqlite` 需 Node ≥ 22.13，或任意 bun 的 `bun:sqlite`），而裸 `node` 由 exec 时的
-PATH 解析，那不是写它的环境：2026-09-08 某次 restart 的 PATH 把 `/usr/bin` 排在 fnm shim
-之前 ⟹ 解析成 v18.20.4 ⟹ **55 个 bot daemon 全部启动即崩**，飞书里所有话题看似全丢（57 个
-SQLite 库其实完好）。**supervisor 自身不需要 SQLite，所以它照常打印「✅ daemon 已重启」**
-—— 这个失败形状是记在这里的唯一理由：报成功、孩子全灭，看日志前无从分辨。
-现在 preflight 会在**拆掉现有 fleet 之前**按引擎能力拒绝（逃生阀 `BOTMUX_INTERPRETER=<abs>`）。
-
-**包管理器是 bun**（`packageManager: bun@1.4.4`，锁文件 `bun.lock`）。装依赖用 `bun install --frozen-lockfile`。
-
-⚠️ `trustedDependencies: ["electron","node-pty"]` **不能删**：bun 默认**不跑依赖的生命周期脚本**，而 `node-pty` 要靠它 `node-gyp` 编出 `build/Release/pty.node` —— 少了这个，PTY 全废、编译版二进制也打不出来（`pty.node` 是被嵌进去的）。electron 的 postinstall 负责下载对应平台的二进制。
-
-这个名单**刻意只有两项**（与 pnpm 时代的 `onlyBuiltDependencies` 逐字一致），别照着"顺手补全"往里加 esbuild —— 实测 esbuild 虽然有 postinstall，但它的二进制由 `@esbuild/<platform>` 平台包直接提供：空白目录里 `bun install esbuild` 不跑任何脚本，`esbuild --version` 照样输出 0.28.2。加进白名单只会让 bun 比 pnpm 多跑脚本、扩大两者的行为差异，与迁移目标相反。
-
-注意与「用户怎么装 botmux」区分开：`install-diagnostics.ts` 的 `InstallKind`（含 `'pnpm-global'`）与 `maintenance.ts` 的自动更新说的是**终端用户的安装方式**，线上确实有人 `pnpm i -g botmux`。那些**不是**本仓库的构建工具链，不要跟着一起改。
+- 工具链见 [质量与工具链](docs/agent/quality.md)，启动、构建隔离与全局指向见 [运行可靠性](docs/agent/reliability.md)。
+- 本机源码交付和隔离交互验证按 [LOCAL_OVERLAY.md](LOCAL_OVERLAY.md#本机源码交付约定)。
 
 ### Bun 开发链路
 
@@ -124,24 +103,6 @@ BOTMUX_NO_CLAIM=1 bun run use:here   # 逃生阀：本次不认领
 让 daemon 和 worker 共用独立 wrapper，保留共享全局 binary。
 不要仅为隔离 wrapper 将 daemon 放入新的 user namespace：恢复的 CLI 可能仍在宿主
 namespace，新 worker 无权读取它的 `/proc/<pid>/fd`，会导致 transcript 桥接失联。
-
-### 改动需用户手动测试时 → 部署本 checkout 到 live daemon
-
-当改动需要用户在飞书里**手动验证**（而非纯单测能覆盖），先完成本地检查，并确认部署、重启及 live 手测已有明确授权；已有授权按范围执行，无需重复确认。按运行环境选择：
-
-- Linux 已启用 `botmux.service`：核对 unit 的入口与目标部署产物，按 [本地部署规则](LOCAL_OVERLAY.md#build-and-deployment)完成构建和备份，再从会话外执行：
-
-```bash
-systemctl --user restart botmux.service
-```
-
-- 未由 systemd 管理的开发环境：获得全局认领和重启授权后，才执行：
-
-```bash
-bun run switch:here && bun run daemon:restart
-```
-
-开发环境的 `bun run daemon:restart` 从当前 checkout 的 `dist/cli.js` 重启，避免裸 `botmux restart` 被 PATH 中其它安装抢先；此命令不适用于已启用 `botmux.service` 的本机生产环境。全局认领会影响所有 bot，验证后的回切也须在授权范围内完成，避免删除 review worktree 后全局 shim 失效。systemd 重启后核验 `botmux status` 和 `/proc/<supervisor-pid>/cgroup`，确认 supervisor 属于 `botmux.service`。
 
 ## 模块结构
 
@@ -214,7 +175,7 @@ daemon 两条入口（`handleNewTopicAdmitted` / `handleThreadReplyAdmitted`）�
 
 - 标题与 commit message 同格式：`type(scope): 中文描述`
 - 描述用**中文说明**：改了什么、为什么、影响面（涉及哪些模块/会话类型）
-- 附**实际测试验证**：贴出跑过的命令和关键结果（`bun run build`、`bun run test`、相关 e2e），不要只写「应该没问题」；需要 live 验证时，在明确授权后按上文「改动需用户手动测试时」的环境分支部署、重启，在飞书里实测并注明结果
+- 附**实际测试验证**：贴出跑过的命令和关键结果（`bun run build`、`bun run test`、相关 e2e），不要只写「应该没问题」；需要交互验证时在隔离环境实测并注明限制，不部署本机生产
 - UI 类改动（飞书卡片 / dashboard / web 终端）附**截图示意**，让 reviewer 不用跑代码就能看到效果
 - **不写飞书群内真人名字，也不写机器人协作花名/内部 review 编排**：commit message 与 PR 标题/描述进的是**公开 git 历史**，读者不需要知道群里谁参与、谁审的。① 不出现群成员真名——验证描述用中性客观表述（如「矮视口下成员/机器人行都能滚动可见」，而不是「某某/某某两行成员」）；② 不出现 `@Codex`、`Codex 复审`、`双审`、`首审`、`双审收敛` 这类多 bot 协作花名，验证只陈述**做了什么验证、结果如何**的客观事实，不写「谁审的」。（`Co-authored-by` git 署名 trailer 属正常署名规范，不在此列。）
 
